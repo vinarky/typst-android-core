@@ -240,3 +240,9 @@ impl World for AndroidWorld<'_> {
         Some(self.today)
     }
 }
+
+impl typst_ide::IdeWorld for AndroidWorld<'_> {
+    fn upcast(&self) -> &dyn World {
+        self
+    }
+}

@@ -15,7 +15,7 @@ use typst::layout::{Abs, Point};
 use typst::syntax::{FileId, RootedPath, VirtualPath, VirtualRoot};
 use typst::{World, WorldExt};
 use typst_ide::Jump;
-use typst_layout::PagedDocument;
+use typst_layout::{PagedDocument, PagedPosition};
 
 use crate::world::{AndroidWorld, FileCache, FontStore};
 
@@ -359,7 +359,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeJumpFromPdf(
         return make_jstring(&mut env, not_found);
     };
     let page_idx = page_index.max(0) as usize;
-    let Some(page) = last.document.pages().get(page_idx) else {
+    let Some(_page) = last.document.pages().get(page_idx) else {
         return make_jstring(&mut env, not_found);
     };
     let store_guard = match font_store().read() {
@@ -377,7 +377,14 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeJumpFromPdf(
     );
 
     let click = Point::new(Abs::pt(x_pt), Abs::pt(y_pt));
-    let Some(jump) = typst_ide::jump_from_click(&world, &last.document, &page.frame, click) else {
+    let Some(page_num) = std::num::NonZeroUsize::new(page_idx + 1) else {
+        return make_jstring(&mut env, not_found);
+    };
+    let pos = PagedPosition {
+        page: page_num,
+        point: click,
+    };
+    let Some(jump) = typst_ide::jump_from_click(&world, &last.document, &pos) else {
         return make_jstring(&mut env, not_found);
     };
 
