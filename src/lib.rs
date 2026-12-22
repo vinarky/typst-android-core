@@ -366,7 +366,11 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeRenderLivePage(
     };
 
     let scale = pixel_per_pt.clamp(0.25, 4.0);
-    let pixmap = typst_render::render(page, scale);
+    let opts = typst_render::RenderOptions {
+        pixel_per_pt: typst::utils::Scalar::new(scale as f64),
+        render_bleed: false,
+    };
+    let pixmap = typst_render::render(page, &opts);
     let w = pixmap.width();
     let h = pixmap.height();
     let pixels = pixmap.data();
