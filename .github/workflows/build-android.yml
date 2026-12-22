@@ -30,9 +30,9 @@ jobs:
           tool: cargo-ndk
 
       - name: Build libtypst_android.so (arm64-v8a)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_ROOT }}
         run: |
+          echo "Using ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+          unset ANDROID_NDK_HOME
           cargo ndk -t arm64-v8a -o ./jniLibs build --release
           ls -lh ./jniLibs/arm64-v8a/libtypst_android.so
 
