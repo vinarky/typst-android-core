@@ -11,11 +11,12 @@ use jni::sys::{jboolean, jdouble, jint, jstring};
 use jni::JNIEnv;
 use serde::Serialize;
 use typst::diag::SourceDiagnostic;
+use typst::introspection::PagedPosition;
 use typst::layout::{Abs, Point};
 use typst::syntax::{FileId, RootedPath, VirtualPath, VirtualRoot};
 use typst::{World, WorldExt};
 use typst_ide::Jump;
-use typst_layout::{PagedDocument, PagedPosition};
+use typst_layout::PagedDocument;
 
 use crate::world::{AndroidWorld, FileCache, FontStore};
 
