@@ -7,19 +7,21 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jdouble, jint, jstring};
+use jni::sys::{jboolean, jbyteArray, jdouble, jfloat, jint, jstring};
 use jni::JNIEnv;
 use serde::Serialize;
 use typst::diag::SourceDiagnostic;
 use typst::introspection::PagedPosition;
 use typst::layout::{Abs, Point};
 use typst::syntax::{FileId, RootedPath, VirtualPath, VirtualRoot};
-use typst::{World, WorldExt};
+use typst::utils::LazyHash;
+use typst::{Library, LibraryExt, World, WorldExt};
 use typst_ide::Jump;
 use typst_layout::PagedDocument;
 
 use crate::world::{AndroidWorld, FileCache, FontStore};
 
+static LIBRARY: OnceLock<LazyHash<Library>> = OnceLock::new();
 static FONT_STORE: OnceLock<RwLock<FontStore>> = OnceLock::new();
 static FILE_CACHE: OnceLock<FileCache> = OnceLock::new();
 static CACHE_DIR: OnceLock<RwLock<PathBuf>> = OnceLock::new();
@@ -54,6 +56,17 @@ struct CompileResultJson {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct LiveCompileResultJson {
+    ok: bool,
+    page_count: usize,
+    duration_ms: u64,
+    page_sizes: Vec<[f64; 2]>, // [widthPt, heightPt] per page
+    errors: Vec<DiagnosticJson>,
+    warnings: Vec<DiagnosticJson>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct JumpToSourceJson {
     ok: bool,
     file: Option<String>,
@@ -65,9 +78,13 @@ struct JumpToSourceJson {
 #[serde(rename_all = "camelCase")]
 struct JumpToPdfJson {
     ok: bool,
-    page: Option<usize>, // 0-indexed page number matching PDFium
+    page: Option<usize>, // 0-indexed page number matching PDFium / live renderer
     x_pt: Option<f64>,
     y_pt: Option<f64>,
+}
+
+fn shared_library() -> &'static LazyHash<Library> {
+    LIBRARY.get_or_init(|| LazyHash::new(Library::default()))
 }
 
 fn font_store() -> &'static RwLock<FontStore> {
@@ -155,6 +172,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeInit(
         dirs.push(PathBuf::from(fonts_str));
     }
 
+    let _ = shared_library();
     let count = if FONT_STORE.get().is_none() {
         let loaded = FontStore::load(&dirs);
         let n = loaded.fonts.len();
@@ -201,11 +219,166 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeClearCache(
     if clear_packages != 0 {
         let dir = cache_dir_lock().read().map(|p| p.clone()).unwrap_or_default();
         if let Err(e) = packages::clear_package_cache(&dir) {
-            let msg = format!("{{\"ok\":false,\"error\":{}}}", serde_json::to_string(&e).unwrap_or_default());
+            let msg = format!(
+                "{{\"ok\":false,\"error\":{}}}",
+                serde_json::to_string(&e).unwrap_or_default()
+            );
             return make_jstring(&mut env, &msg);
         }
     }
     make_jstring(&mut env, "{\"ok\":true}")
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeClearLiveBuffer(
+    mut env: JNIEnv,
+    _class: JClass,
+    abs_path: JString,
+) {
+    if let Ok(p) = get_string(&mut env, &abs_path) {
+        file_cache().clear_live_overlay(&PathBuf::from(p));
+    }
+}
+
+/// Compiles directly in RAM using `Source::replace` overlay (no disk write, no PDF serialization),
+/// mirroring `typst.app/play/`'s instant live preview pipeline.
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileLive(
+    mut env: JNIEnv,
+    _class: JClass,
+    project_dir: JString,
+    main_file_rel: JString,
+    active_file_rel: JString,
+    active_content: JString,
+    offline_only: jboolean,
+) -> jstring {
+    let start = Instant::now();
+    let (root_str, main_rel, active_rel, content_str) = match (
+        get_string(&mut env, &project_dir),
+        get_string(&mut env, &main_file_rel),
+        get_string(&mut env, &active_file_rel),
+        get_string(&mut env, &active_content),
+    ) {
+        (Ok(r), Ok(m), Ok(a), Ok(c)) => (r, m, a, c),
+        _ => {
+            return make_jstring(
+                &mut env,
+                "{\"ok\":false,\"pageCount\":0,\"durationMs\":0,\"pageSizes\":[],\"errors\":[{\"message\":\"Invalid JNI arguments\"}],\"warnings\":[]}",
+            );
+        }
+    };
+
+    let root_path = PathBuf::from(&root_str);
+    let cache_dir = cache_dir_lock().read().map(|p| p.clone()).unwrap_or_default();
+
+    // Update the edited file's Source strictly in RAM via Source::replace (preserves comemo cache)
+    if let Ok(vpath) = VirtualPath::new(&active_rel) {
+        let active_id = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
+        if let Ok(abs_active) = active_id.vpath().realize(&root_path) {
+            file_cache().update_live_overlay(abs_active, active_id, &content_str);
+        }
+    }
+
+    let store_guard = match font_store().read() {
+        Ok(g) => g,
+        Err(_) => {
+            return make_jstring(
+                &mut env,
+                "{\"ok\":false,\"pageCount\":0,\"durationMs\":0,\"pageSizes\":[],\"errors\":[{\"message\":\"Font store lock poisoned\"}],\"warnings\":[]}",
+            );
+        }
+    };
+
+    let world = AndroidWorld::new(
+        root_path.clone(),
+        &main_rel,
+        cache_dir.clone(),
+        offline_only != 0,
+        shared_library(),
+        &store_guard,
+        file_cache(),
+    );
+
+    let compiled = typst::compile::<PagedDocument>(&world);
+    let warnings: Vec<DiagnosticJson> = compiled
+        .warnings
+        .iter()
+        .map(|w| format_diagnostic(&world, w))
+        .collect();
+
+    let result = match compiled.output {
+        Ok(document) => {
+            let page_sizes: Vec<[f64; 2]> = document
+                .pages()
+                .iter()
+                .map(|p| [p.frame.width().to_pt(), p.frame.height().to_pt()])
+                .collect();
+            let page_count = page_sizes.len();
+            if let Ok(mut guard) = last_compiled().lock() {
+                *guard = Some(LastCompiled {
+                    project_dir: root_path,
+                    main_file: main_rel,
+                    cache_dir,
+                    document,
+                });
+            }
+            LiveCompileResultJson {
+                ok: true,
+                page_count,
+                duration_ms: start.elapsed().as_millis() as u64,
+                page_sizes,
+                errors: vec![],
+                warnings,
+            }
+        }
+        Err(errs) => LiveCompileResultJson {
+            ok: false,
+            page_count: 0,
+            duration_ms: start.elapsed().as_millis() as u64,
+            page_sizes: vec![],
+            errors: errs.iter().map(|e| format_diagnostic(&world, e)).collect(),
+            warnings,
+        },
+    };
+
+    let json = serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":false}".into());
+    make_jstring(&mut env, &json)
+}
+
+/// Rasterizes a page directly from the last compiled `PagedDocument` in RAM into RGBA bytes.
+/// Output format: `[width_u32_le (4 bytes), height_u32_le (4 bytes), rgba_pixels...]`.
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeRenderLivePage(
+    env: JNIEnv,
+    _class: JClass,
+    page_index: jint,
+    pixel_per_pt: jfloat,
+) -> jbyteArray {
+    let guard = match last_compiled().lock() {
+        Ok(g) => g,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let Some(last) = guard.as_ref() else {
+        return std::ptr::null_mut();
+    };
+    let Some(page) = last.document.pages().get(page_index.max(0) as usize) else {
+        return std::ptr::null_mut();
+    };
+
+    let scale = pixel_per_pt.clamp(0.25, 4.0);
+    let pixmap = typst_render::render(page, scale);
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let pixels = pixmap.data();
+
+    let mut out = Vec::with_capacity(8 + pixels.len());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(pixels);
+
+    env.byte_array_from_slice(&out)
+        .map(|arr| arr.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -251,7 +424,10 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileToPdf(
     let store_guard = match font_store().read() {
         Ok(g) => g,
         Err(_) => {
-            return make_jstring(&mut env, "{\"ok\":false,\"errors\":[{\"message\":\"Font store lock poisoned\"}]}");
+            return make_jstring(
+                &mut env,
+                "{\"ok\":false,\"errors\":[{\"message\":\"Font store lock poisoned\"}]}",
+            );
         }
     };
 
@@ -260,6 +436,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileToPdf(
         &main_str,
         cache_dir.clone(),
         offline_only != 0,
+        shared_library(),
         &store_guard,
         file_cache(),
     );
@@ -373,6 +550,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeJumpFromPdf(
         &last.main_file,
         last.cache_dir.clone(),
         true,
+        shared_library(),
         &store_guard,
         file_cache(),
     );
@@ -451,6 +629,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeJumpFromSource(
         &last.main_file,
         last.cache_dir.clone(),
         true,
+        shared_library(),
         &store_guard,
         file_cache(),
     );

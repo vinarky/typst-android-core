@@ -83,11 +83,13 @@ struct CachedBytes {
     bytes: Bytes,
 }
 
-/// Persistent in-memory file cache shared across compilations for fast incremental updates.
+/// Persistent in-memory file & live-editor-buffer cache shared across compilations.
+/// Using `Source::replace` keeps Typst's internal AST & comemo memoization hot!
 #[derive(Default)]
 pub struct FileCache {
     sources: Mutex<HashMap<PathBuf, CachedSource>>,
     files: Mutex<HashMap<PathBuf, CachedBytes>>,
+    live_overlays: Mutex<HashMap<PathBuf, Source>>,
 }
 
 impl FileCache {
@@ -98,9 +100,38 @@ impl FileCache {
         if let Ok(mut m) = self.files.lock() {
             m.clear();
         }
+        if let Ok(mut m) = self.live_overlays.lock() {
+            m.clear();
+        }
+    }
+
+    pub fn update_live_overlay(&self, abs_path: PathBuf, id: FileId, text: &str) {
+        if let Ok(mut map) = self.live_overlays.lock() {
+            if let Some(existing) = map.get_mut(&abs_path) {
+                if existing.id() == id {
+                    existing.replace(text);
+                    return;
+                }
+            }
+            map.insert(abs_path, Source::new(id, text.to_owned()));
+        }
+    }
+
+    pub fn clear_live_overlay(&self, abs_path: &Path) {
+        if let Ok(mut map) = self.live_overlays.lock() {
+            map.remove(abs_path);
+        }
     }
 
     pub fn load_source(&self, id: FileId, path: &Path) -> FileResult<Source> {
+        if let Ok(overlays) = self.live_overlays.lock() {
+            if let Some(src) = overlays.get(path) {
+                if src.id() == id {
+                    return Ok(src.clone());
+                }
+            }
+        }
+
         let meta = fs::metadata(path).map_err(|e| FileError::from_io(e, path))?;
         let mtime = meta.modified().ok();
         let len = meta.len();
@@ -157,14 +188,14 @@ impl FileCache {
     }
 }
 
-/// Per-compilation Typst `World` backed by a local project directory, Android system fonts,
-/// persistent in-memory file cache, and `@preview/*` package cache.
+/// Per-compilation Typst `World` backed by shared `Library`, `FontStore`, `FileCache`,
+/// and `@preview/*` package cache.
 pub struct AndroidWorld<'a> {
     pub root: PathBuf,
     cache_dir: PathBuf,
     offline_only: bool,
     main_id: FileId,
-    library: LazyHash<Library>,
+    library: &'a LazyHash<Library>,
     font_store: &'a FontStore,
     file_cache: &'a FileCache,
     today: Datetime,
@@ -176,10 +207,12 @@ impl<'a> AndroidWorld<'a> {
         main_rel: &str,
         cache_dir: PathBuf,
         offline_only: bool,
+        library: &'a LazyHash<Library>,
         font_store: &'a FontStore,
         file_cache: &'a FileCache,
     ) -> Self {
-        let vpath = VirtualPath::new(main_rel).unwrap_or_else(|_| VirtualPath::new("main.typ").unwrap());
+        let vpath =
+            VirtualPath::new(main_rel).unwrap_or_else(|_| VirtualPath::new("main.typ").unwrap());
         let main_id = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
         let now = Local::now();
         let today = Datetime::from_ymd(now.year(), now.month() as u8, now.day() as u8)
@@ -189,7 +222,7 @@ impl<'a> AndroidWorld<'a> {
             cache_dir,
             offline_only,
             main_id,
-            library: LazyHash::new(Library::default()),
+            library,
             font_store,
             file_cache,
             today,
@@ -211,7 +244,7 @@ impl<'a> AndroidWorld<'a> {
 
 impl World for AndroidWorld<'_> {
     fn library(&self) -> &LazyHash<Library> {
-        &self.library
+        self.library
     }
 
     fn book(&self) -> &LazyHash<FontBook> {

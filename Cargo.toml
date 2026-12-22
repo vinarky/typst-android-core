@@ -1,8 +1,8 @@
 [package]
 name = "typst-android-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Full-native Rust JNI engine for Typst PDF compilation, @preview packages, and bidirectional PDF-source jump on Android (arm64-v8a)"
+description = "Full-native Rust JNI engine for Typst live in-RAM rendering, PDF compilation, @preview packages, and bidirectional jump on Android (arm64-v8a)"
 license = "Apache-2.0"
 
 [lib]
@@ -14,6 +14,7 @@ typst = "=0.15.1"
 typst-ide = "=0.15.1"
 typst-layout = "=0.15.1"
 typst-pdf = "=0.15.1"
+typst-render = "=0.15.1"
 typst-assets = { version = "=0.15.1", features = ["fonts"] }
 jni = "0.21"
 serde = { version = "1", features = ["derive"] }
