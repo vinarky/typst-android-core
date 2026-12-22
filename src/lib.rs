@@ -11,7 +11,7 @@ use jni::JNIEnv;
 use serde::Serialize;
 use typst::diag::SourceDiagnostic;
 use typst_layout::PagedDocument;
-use typst::World;
+use typst::{World, WorldExt};
 
 use crate::world::{AndroidWorld, FontStore};
 
@@ -46,13 +46,12 @@ fn format_diagnostic(world: &AndroidWorld<'_>, diag: &SourceDiagnostic) -> Diagn
     let (file, line, column) = if let Some(id) = span.id() {
         let path_str = id.vpath().get_with_slash().to_string();
         let (ln, col) = world
-            .source(id)
-            .ok()
-            .and_then(|src| {
-                let range = span.number().and_then(|num| src.range(num, span.subrange()))?;
+            .range(span)
+            .zip(world.source(id).ok())
+            .map(|(range, src)| {
                 let line_idx = src.lines().byte_to_line(range.start);
                 let col_idx = src.lines().byte_to_column(range.start);
-                Some((line_idx.map(|l| l + 1), col_idx.map(|c| c + 1)))
+                (line_idx.map(|l| l + 1), col_idx.map(|c| c + 1))
             })
             .unwrap_or((None, None));
         (Some(path_str), ln, col)
@@ -154,7 +153,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileToPdf(
 
     let result = match compiled.output {
         Ok(document) => {
-            let page_count = document.pages.len();
+            let page_count = document.pages().len();
             match typst_pdf::pdf(&document, &Default::default()) {
                 Ok(pdf_bytes) => {
                     let out_path = PathBuf::from(&out_str);

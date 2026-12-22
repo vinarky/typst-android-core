@@ -98,7 +98,7 @@ impl<'a> AndroidWorld<'a> {
         }
         id.vpath()
             .realize(&self.root)
-            .ok_or_else(|| FileError::AccessDenied)
+            .map_err(|_| FileError::AccessDenied)
     }
 }
 
