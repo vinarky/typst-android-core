@@ -1,0 +1,4 @@
+/target
+/jniLibs
+*.tar.gz
+*.sha256

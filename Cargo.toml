@@ -1,0 +1,26 @@
+[package]
+name = "typst-android-core"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Rust JNI wrapper for Typst PDF compilation on Android (arm64-v8a)"
+license = "Apache-2.0"
+
+[lib]
+name = "typst_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+typst = "=0.15.1"
+typst-layout = "=0.15.1"
+typst-pdf = "=0.15.1"
+typst-assets = { version = "=0.15.1", features = ["fonts"] }
+jni = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
