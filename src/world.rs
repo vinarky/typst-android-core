@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use chrono::{Datelike, Local};
 use typst::diag::{FileError, FileResult};
-use typst::foundations::{Bytes, Datetime};
-use typst::syntax::{FileId, Source, VirtualPath};
+use typst::foundations::{Bytes, Datetime, Duration};
+use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
@@ -29,7 +29,7 @@ impl FontStore {
         for dir in extra_font_dirs {
             load_fonts_from_dir(dir, &mut fonts);
         }
-        let book = LazyHash::new(FontBook::build(&fonts));
+        let book = LazyHash::new(FontBook::from_fonts(&fonts));
         Self { book, fonts }
     }
 }
@@ -74,7 +74,8 @@ pub struct AndroidWorld<'a> {
 
 impl<'a> AndroidWorld<'a> {
     pub fn new(root: PathBuf, main_rel: &str, font_store: &'a FontStore) -> Self {
-        let main_id = FileId::new(None, VirtualPath::new(main_rel));
+        let vpath = VirtualPath::new(main_rel).unwrap_or_else(|_| VirtualPath::new("main.typ").unwrap());
+        let main_id = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
         let now = Local::now();
         let today = Datetime::from_ymd(now.year(), now.month() as u8, now.day() as u8)
             .unwrap_or_else(|| Datetime::from_ymd(2026, 1, 1).unwrap());
@@ -90,13 +91,13 @@ impl<'a> AndroidWorld<'a> {
     }
 
     fn resolve_path(&self, id: FileId) -> FileResult<PathBuf> {
-        if id.package().is_some() {
+        if matches!(id.root(), VirtualRoot::Package(_)) {
             return Err(FileError::Other(Some(
                 "Package resolution (@preview/*) will be added in v0.2.0".into(),
             )));
         }
         id.vpath()
-            .resolve(&self.root)
+            .realize(&self.root)
             .ok_or_else(|| FileError::AccessDenied)
     }
 }
@@ -144,7 +145,7 @@ impl World for AndroidWorld<'_> {
         self.font_store.fonts.get(index).cloned()
     }
 
-    fn today(&self, _offset: Option<i64>) -> Option<Datetime> {
+    fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {
         Some(self.today)
     }
 }
