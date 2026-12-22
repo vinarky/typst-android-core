@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use jni::objects::{JByteBuffer, JClass, JString};
-use jni::sys::{jboolean, jbyteArray, jdouble, jfloat, jint, jstring};
+use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, jstring};
 use jni::JNIEnv;
 use serde::Serialize;
 use typst::diag::SourceDiagnostic;
@@ -298,14 +298,16 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeMeasureLivePage(
         return make_jstring(&mut env, "{\"ok\":false}");
     };
     let scale = pixel_per_pt.clamp(0.25, 4.0) as f64;
-    let w = (page.frame.width().to_pt() * scale).ceil().max(1.0) as u32;
-    let h = (page.frame.height().to_pt() * scale).ceil().max(1.0) as u32;
+    // Add a small padding margin so the caller's scratch ByteBuffer always fits
+    // `typst_render::render`'s actual pixmap dimensions without rounding mismatch.
+    let w = (page.frame.width().to_pt() * scale).ceil().max(1.0) as u32 + 8;
+    let h = (page.frame.height().to_pt() * scale).ceil().max(1.0) as u32 + 8;
     let msg = format!("{{\"ok\":true,\"width\":{w},\"height\":{h}}}");
     make_jstring(&mut env, &msg)
 }
 
 /// Zero-copy rasterization into a caller-allocated direct `ByteBuffer` (RGBA8888).
-/// Returns `true` if pixels were written directly into `dst_buffer`.
+/// Returns packed `(pixmap.width() << 32) | pixmap.height()` on success, or `0` on failure.
 #[no_mangle]
 pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeRenderLivePageDirect(
     env: JNIEnv,
@@ -313,7 +315,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeRenderLivePageDi
     page_index: jint,
     pixel_per_pt: jfloat,
     dst_buffer: JByteBuffer,
-) -> jboolean {
+) -> jlong {
     let Ok(dst_ptr) = env.get_direct_buffer_address(&dst_buffer) else {
         return 0;
     };
@@ -337,6 +339,8 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeRenderLivePageDi
         render_bleed: false,
     };
     let pixmap = typst_render::render(page, &opts);
+    let w = pixmap.width();
+    let h = pixmap.height();
     let src = pixmap.data();
     if dst_cap < src.len() {
         return 0;
@@ -345,7 +349,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeRenderLivePageDi
     unsafe {
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len());
     }
-    1
+    ((w as jlong) << 32) | (h as jlong)
 }
 
 /// Compiles directly in RAM using `Source::replace` overlay (no disk write, no PDF serialization),
@@ -458,46 +462,6 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileLive(
 
     let json = serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":false}".into());
     make_jstring(&mut env, &json)
-}
-
-/// Rasterizes a page directly from the last compiled `PagedDocument` in RAM into RGBA bytes.
-/// Output format: `[width_u32_le (4 bytes), height_u32_le (4 bytes), rgba_pixels...]`.
-#[no_mangle]
-pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeRenderLivePage(
-    env: JNIEnv,
-    _class: JClass,
-    page_index: jint,
-    pixel_per_pt: jfloat,
-) -> jbyteArray {
-    let guard = match last_compiled().lock() {
-        Ok(g) => g,
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let Some(last) = guard.as_ref() else {
-        return std::ptr::null_mut();
-    };
-    let Some(page) = last.document.pages().get(page_index.max(0) as usize) else {
-        return std::ptr::null_mut();
-    };
-
-    let scale = pixel_per_pt.clamp(0.25, 4.0);
-    let opts = typst_render::RenderOptions {
-        pixel_per_pt: typst::utils::Scalar::new(scale as f64),
-        render_bleed: false,
-    };
-    let pixmap = typst_render::render(page, &opts);
-    let w = pixmap.width();
-    let h = pixmap.height();
-    let pixels = pixmap.data();
-
-    let mut out = Vec::with_capacity(8 + pixels.len());
-    out.extend_from_slice(&w.to_le_bytes());
-    out.extend_from_slice(&h.to_le_bytes());
-    out.extend_from_slice(pixels);
-
-    env.byte_array_from_slice(&out)
-        .map(|arr| arr.into_raw())
-        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
