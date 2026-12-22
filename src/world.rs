@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -10,7 +11,7 @@ use typst::foundations::{Bytes, Datetime, Duration};
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
-use typst::{Library, LibraryExt, World};
+use typst::{Library, World};
 
 use crate::packages;
 
@@ -18,40 +19,119 @@ use crate::packages;
 pub struct FontStore {
     pub book: LazyHash<FontBook>,
     pub fonts: Vec<Font>,
+    pub sources: Vec<FontSource>,
+    pub paths: Vec<Option<PathBuf>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FontSource {
+    Project,
+    Global,
+    System,
+    Builtin,
+}
+
+impl FontSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Global => "global",
+            Self::System => "system",
+            Self::Builtin => "builtin",
+        }
+    }
 }
 
 impl FontStore {
     pub fn load(extra_font_dirs: &[PathBuf]) -> Self {
         let mut fonts = Vec::new();
+        let mut sources = Vec::new();
+        let mut paths = Vec::new();
+        for dir in extra_font_dirs {
+            if dir != Path::new("/system/fonts") {
+                let before = fonts.len();
+                load_fonts_from_dir(dir, &mut fonts, &mut paths);
+                sources.extend(std::iter::repeat_n(
+                    FontSource::Global,
+                    fonts.len() - before,
+                ));
+            }
+        }
+
+        // Load Android system fonts when accessible
+        let sys_fonts = Path::new("/system/fonts");
+        if sys_fonts.exists() {
+            let before = fonts.len();
+            load_fonts_from_dir(sys_fonts, &mut fonts, &mut paths);
+            sources.extend(std::iter::repeat_n(
+                FontSource::System,
+                fonts.len() - before,
+            ));
+        }
+
         for data in typst_assets::fonts() {
             let bytes = Bytes::new(data);
             for font in Font::iter(bytes) {
                 fonts.push(font);
+                sources.push(FontSource::Builtin);
+                paths.push(None);
             }
         }
-        // Load Android system fonts when accessible
-        let sys_fonts = Path::new("/system/fonts");
-        if sys_fonts.exists() {
-            load_fonts_from_dir(sys_fonts, &mut fonts);
-        }
-        for dir in extra_font_dirs {
-            if dir != sys_fonts {
-                load_fonts_from_dir(dir, &mut fonts);
+        Self::from_fonts(fonts, sources, paths)
+    }
+
+    pub fn with_project_fonts(global: &Self, project_dir: &Path) -> Self {
+        let mut fonts = Vec::new();
+        let mut paths = Vec::new();
+        load_fonts_from_dir(project_dir, &mut fonts, &mut paths);
+        let mut sources = vec![FontSource::Project; fonts.len()];
+        fonts.extend(global.fonts.iter().cloned());
+        sources.extend(global.sources.iter().copied());
+        paths.extend(global.paths.iter().cloned());
+        Self::from_fonts(fonts, sources, paths)
+    }
+
+    pub fn project_signature(project_dir: &Path) -> u64 {
+        let mut paths = Vec::new();
+        collect_font_paths(project_dir, &mut paths);
+        paths.sort();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for path in paths {
+            path.hash(&mut hasher);
+            if let Ok(metadata) = fs::metadata(&path) {
+                metadata.len().hash(&mut hasher);
+                metadata.modified().ok().hash(&mut hasher);
             }
         }
+        hasher.finish()
+    }
+
+    fn from_fonts(fonts: Vec<Font>, sources: Vec<FontSource>, paths: Vec<Option<PathBuf>>) -> Self {
         let book = LazyHash::new(FontBook::from_fonts(&fonts));
-        Self { book, fonts }
+        Self {
+            book,
+            fonts,
+            sources,
+            paths,
+        }
     }
 }
 
-fn load_fonts_from_dir(dir: &Path, out: &mut Vec<Font>) {
+fn collect_font_paths(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            load_fonts_from_dir(&path, out);
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_font_paths(&path, out);
             continue;
         }
         let ext = path
@@ -62,12 +142,56 @@ fn load_fonts_from_dir(dir: &Path, out: &mut Vec<Font>) {
         if !matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
             continue;
         }
+        out.push(path);
+    }
+}
+
+fn load_fonts_from_dir(dir: &Path, out: &mut Vec<Font>, paths: &mut Vec<Option<PathBuf>>) {
+    let mut font_paths = Vec::new();
+    collect_font_paths(dir, &mut font_paths);
+    for path in font_paths {
         if let Ok(raw) = fs::read(&path) {
             let bytes = Bytes::new(raw);
             for font in Font::iter(bytes) {
                 out.push(font);
+                paths.push(Some(path.clone()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_font_overrides_same_global_font_family() {
+        let Some(data) = typst_assets::fonts().next() else {
+            panic!("Typst assets should contain a font");
+        };
+        let project_dir =
+            std::env::temp_dir().join(format!("typst-project-font-test-{}", std::process::id()));
+        fs::create_dir_all(&project_dir).unwrap();
+        let font_path = project_dir.join("font.ttf");
+        fs::write(&font_path, data).unwrap();
+
+        let global = FontStore::load(&[]);
+        let project = FontStore::with_project_fonts(&global, &project_dir);
+        let (project_font, project_path) = project
+            .fonts
+            .iter()
+            .zip(project.paths.iter())
+            .find(|(_, path)| path.as_ref() == Some(&font_path))
+            .expect("project font should load");
+        let info = project_font.info();
+        let selected = project
+            .book
+            .select(&info.family.to_lowercase(), info.variant)
+            .expect("project font family should be selectable");
+
+        assert_eq!(project.sources[selected], FontSource::Project);
+        assert_eq!(project_path.as_ref(), Some(&font_path));
+        fs::remove_dir_all(project_dir).unwrap();
     }
 }
 

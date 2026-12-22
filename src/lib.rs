@@ -2,8 +2,8 @@ mod packages;
 mod world;
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use jni::objects::{JByteBuffer, JClass, JString};
@@ -23,6 +23,8 @@ use crate::world::{AndroidWorld, FileCache, FontStore};
 
 static LIBRARY: OnceLock<LazyHash<Library>> = OnceLock::new();
 static FONT_STORE: OnceLock<RwLock<FontStore>> = OnceLock::new();
+static PROJECT_FONT_STORE: OnceLock<Mutex<Option<(PathBuf, u64, Arc<FontStore>)>>> =
+    OnceLock::new();
 static FILE_CACHE: OnceLock<FileCache> = OnceLock::new();
 static CACHE_DIR: OnceLock<RwLock<PathBuf>> = OnceLock::new();
 static LAST_COMPILED: OnceLock<Mutex<Option<LastCompiled>>> = OnceLock::new();
@@ -84,12 +86,49 @@ struct JumpToPdfJson {
     y_pt: Option<f64>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FontFaceJson {
+    family: String,
+    style: String,
+    weight: u16,
+    source: String,
+    path: Option<String>,
+}
+
 fn shared_library() -> &'static LazyHash<Library> {
     LIBRARY.get_or_init(|| LazyHash::new(Library::default()))
 }
 
 fn font_store() -> &'static RwLock<FontStore> {
     FONT_STORE.get_or_init(|| RwLock::new(FontStore::load(&[])))
+}
+
+fn project_font_store_cache() -> &'static Mutex<Option<(PathBuf, u64, Arc<FontStore>)>> {
+    PROJECT_FONT_STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn project_font_store(global: &FontStore, project_dir: &Path) -> Arc<FontStore> {
+    let signature = FontStore::project_signature(project_dir);
+    let mut cached = project_font_store_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_path, cached_signature, store)) = cached.as_ref() {
+        if cached_path == project_dir && *cached_signature == signature {
+            return Arc::clone(store);
+        }
+    }
+
+    let store = Arc::new(FontStore::with_project_fonts(global, project_dir));
+    *cached = Some((project_dir.to_path_buf(), signature, Arc::clone(&store)));
+    store
+}
+
+fn clear_project_font_stores() {
+    let mut cached = project_font_store_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *cached = None;
 }
 
 fn file_cache() -> &'static FileCache {
@@ -203,8 +242,96 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeReloadFonts(
     if let Ok(mut guard) = font_store().write() {
         *guard = loaded;
     }
+    clear_project_font_stores();
     let msg = format!("{{\"ok\":true,\"fonts\":{count}}}");
     make_jstring(&mut env, &msg)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeListFonts(
+    mut env: JNIEnv,
+    _class: JClass,
+    project_dir: JString,
+) -> jstring {
+    let project_dir = match get_string(&mut env, &project_dir) {
+        Ok(path) => PathBuf::from(path),
+        Err(error) => {
+            let msg = format!(
+                "{{\"ok\":false,\"error\":{}}}",
+                serde_json::to_string(&error).unwrap_or_default()
+            );
+            return make_jstring(&mut env, &msg);
+        }
+    };
+    let global_store = match font_store().read() {
+        Ok(store) => store,
+        Err(_) => {
+            return make_jstring(
+                &mut env,
+                "{\"ok\":false,\"error\":\"Font store lock poisoned\"}",
+            )
+        }
+    };
+    let project_store = if project_dir.as_os_str().is_empty() {
+        None
+    } else {
+        Some(project_font_store(&global_store, &project_dir))
+    };
+    let store = project_store.as_deref().unwrap_or(&global_store);
+    let fonts: Vec<FontFaceJson> = store
+        .fonts
+        .iter()
+        .zip(store.sources.iter())
+        .zip(store.paths.iter())
+        .map(|((font, source), path)| FontFaceJson {
+            family: font.info().family.clone(),
+            style: format!("{:?}", font.info().variant.style).to_lowercase(),
+            weight: font.info().variant.weight.to_number(),
+            source: source.as_str().to_string(),
+            path: path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+        })
+        .collect();
+    let result = serde_json::json!({ "ok": true, "fonts": fonts });
+    make_jstring(&mut env, &result.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeValidateFont(
+    mut env: JNIEnv,
+    _class: JClass,
+    font_path: JString,
+) -> jstring {
+    let path = match get_string(&mut env, &font_path) {
+        Ok(path) => PathBuf::from(path),
+        Err(error) => {
+            let msg = format!(
+                "{{\"ok\":false,\"error\":{}}}",
+                serde_json::to_string(&error).unwrap_or_default()
+            );
+            return make_jstring(&mut env, &msg);
+        }
+    };
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            let msg = format!(
+                "{{\"ok\":false,\"error\":{}}}",
+                serde_json::to_string(&error.to_string()).unwrap_or_default()
+            );
+            return make_jstring(&mut env, &msg);
+        }
+    };
+    let faces = typst::text::Font::iter(typst::foundations::Bytes::new(raw)).count();
+    if faces == 0 {
+        return make_jstring(
+            &mut env,
+            "{\"ok\":false,\"error\":\"No readable font faces found\"}",
+        );
+    }
+    let result = serde_json::json!({ "ok": true, "faces": faces });
+    make_jstring(&mut env, &result.to_string())
 }
 
 #[no_mangle]
@@ -401,13 +528,14 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileLive(
         }
     };
 
+    let project_font_store = project_font_store(&store_guard, &root_path);
     let world = AndroidWorld::new(
         root_path.clone(),
         &main_rel,
         cache_dir.clone(),
         offline_only != 0,
         shared_library(),
-        &store_guard,
+        project_font_store.as_ref(),
         file_cache(),
     );
 
@@ -514,13 +642,14 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileToPdf(
         }
     };
 
+    let project_font_store = project_font_store(&store_guard, &root_path);
     let world = AndroidWorld::new(
         root_path.clone(),
         &main_str,
         cache_dir.clone(),
         offline_only != 0,
         shared_library(),
-        &store_guard,
+        project_font_store.as_ref(),
         file_cache(),
     );
 
@@ -628,13 +757,14 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeJumpFromPdf(
         Err(_) => return make_jstring(&mut env, not_found),
     };
 
+    let project_font_store = project_font_store(&store_guard, &last.project_dir);
     let world = AndroidWorld::new(
         last.project_dir.clone(),
         &last.main_file,
         last.cache_dir.clone(),
         true,
         shared_library(),
-        &store_guard,
+        project_font_store.as_ref(),
         file_cache(),
     );
 
@@ -707,13 +837,14 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeJumpFromSource(
         Err(_) => return make_jstring(&mut env, not_found),
     };
 
+    let project_font_store = project_font_store(&store_guard, &last.project_dir);
     let world = AndroidWorld::new(
         last.project_dir.clone(),
         &last.main_file,
         last.cache_dir.clone(),
         true,
         shared_library(),
-        &store_guard,
+        project_font_store.as_ref(),
         file_cache(),
     );
 

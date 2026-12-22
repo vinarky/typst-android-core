@@ -1,6 +1,6 @@
 [package]
 name = "typst-android-core"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Full-native Rust JNI engine for Typst live in-RAM rendering, PDF compilation, @preview packages, and bidirectional jump on Android (arm64-v8a)"
 license = "Apache-2.0"
