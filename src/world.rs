@@ -128,7 +128,7 @@ impl FileCache {
         if let Ok(mut map) = self.live_overlays.lock() {
             if let Some(existing) = map.get_mut(abs_path) {
                 if existing.id() == id {
-                    let len = existing.len_bytes();
+                    let len = existing.text().len();
                     let s = start_byte.min(len);
                     let e = end_byte.max(s).min(len);
                     if existing.text().is_char_boundary(s) && existing.text().is_char_boundary(e) {
