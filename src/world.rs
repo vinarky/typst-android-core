@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use chrono::{Datelike, Local};
 use typst::diag::{FileError, FileResult};
@@ -10,6 +11,8 @@ use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
+
+use crate::packages;
 
 /// Cached font set shared across compilations so cold font loading happens only once.
 pub struct FontStore {
@@ -26,8 +29,15 @@ impl FontStore {
                 fonts.push(font);
             }
         }
+        // Load Android system fonts when accessible
+        let sys_fonts = Path::new("/system/fonts");
+        if sys_fonts.exists() {
+            load_fonts_from_dir(sys_fonts, &mut fonts);
+        }
         for dir in extra_font_dirs {
-            load_fonts_from_dir(dir, &mut fonts);
+            if dir != sys_fonts {
+                load_fonts_from_dir(dir, &mut fonts);
+            }
         }
         let book = LazyHash::new(FontBook::from_fonts(&fonts));
         Self { book, fonts }
@@ -61,19 +71,114 @@ fn load_fonts_from_dir(dir: &Path, out: &mut Vec<Font>) {
     }
 }
 
-/// Per-compilation Typst `World` backed by a local project directory on Android.
+struct CachedSource {
+    mtime: Option<SystemTime>,
+    len: u64,
+    source: Source,
+}
+
+struct CachedBytes {
+    mtime: Option<SystemTime>,
+    len: u64,
+    bytes: Bytes,
+}
+
+/// Persistent in-memory file cache shared across compilations for fast incremental updates.
+#[derive(Default)]
+pub struct FileCache {
+    sources: Mutex<HashMap<PathBuf, CachedSource>>,
+    files: Mutex<HashMap<PathBuf, CachedBytes>>,
+}
+
+impl FileCache {
+    pub fn clear(&self) {
+        if let Ok(mut m) = self.sources.lock() {
+            m.clear();
+        }
+        if let Ok(mut m) = self.files.lock() {
+            m.clear();
+        }
+    }
+
+    pub fn load_source(&self, id: FileId, path: &Path) -> FileResult<Source> {
+        let meta = fs::metadata(path).map_err(|e| FileError::from_io(e, path))?;
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+
+        if let Ok(map) = self.sources.lock() {
+            if let Some(entry) = map.get(path) {
+                if entry.mtime == mtime && entry.len == len && entry.source.id() == id {
+                    return Ok(entry.source.clone());
+                }
+            }
+        }
+
+        let text = fs::read_to_string(path).map_err(|e| FileError::from_io(e, path))?;
+        let source = Source::new(id, text);
+        if let Ok(mut map) = self.sources.lock() {
+            map.insert(
+                path.to_path_buf(),
+                CachedSource {
+                    mtime,
+                    len,
+                    source: source.clone(),
+                },
+            );
+        }
+        Ok(source)
+    }
+
+    pub fn load_bytes(&self, path: &Path) -> FileResult<Bytes> {
+        let meta = fs::metadata(path).map_err(|e| FileError::from_io(e, path))?;
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+
+        if let Ok(map) = self.files.lock() {
+            if let Some(entry) = map.get(path) {
+                if entry.mtime == mtime && entry.len == len {
+                    return Ok(entry.bytes.clone());
+                }
+            }
+        }
+
+        let raw = fs::read(path).map_err(|e| FileError::from_io(e, path))?;
+        let bytes = Bytes::new(raw);
+        if let Ok(mut map) = self.files.lock() {
+            map.insert(
+                path.to_path_buf(),
+                CachedBytes {
+                    mtime,
+                    len,
+                    bytes: bytes.clone(),
+                },
+            );
+        }
+        Ok(bytes)
+    }
+}
+
+/// Per-compilation Typst `World` backed by a local project directory, Android system fonts,
+/// persistent in-memory file cache, and `@preview/*` package cache.
 pub struct AndroidWorld<'a> {
-    root: PathBuf,
+    pub root: PathBuf,
+    cache_dir: PathBuf,
+    offline_only: bool,
     main_id: FileId,
     library: LazyHash<Library>,
     font_store: &'a FontStore,
-    sources: Mutex<HashMap<FileId, Source>>,
-    files: Mutex<HashMap<FileId, Bytes>>,
+    file_cache: &'a FileCache,
     today: Datetime,
 }
 
 impl<'a> AndroidWorld<'a> {
-    pub fn new(root: PathBuf, main_rel: &str, font_store: &'a FontStore) -> Self {
+    pub fn new(
+        root: PathBuf,
+        main_rel: &str,
+        cache_dir: PathBuf,
+        offline_only: bool,
+        font_store: &'a FontStore,
+        file_cache: &'a FileCache,
+    ) -> Self {
         let vpath = VirtualPath::new(main_rel).unwrap_or_else(|_| VirtualPath::new("main.typ").unwrap());
         let main_id = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
         let now = Local::now();
@@ -81,23 +186,25 @@ impl<'a> AndroidWorld<'a> {
             .unwrap_or_else(|| Datetime::from_ymd(2026, 1, 1).unwrap());
         Self {
             root,
+            cache_dir,
+            offline_only,
             main_id,
             library: LazyHash::new(Library::default()),
             font_store,
-            sources: Mutex::new(HashMap::new()),
-            files: Mutex::new(HashMap::new()),
+            file_cache,
             today,
         }
     }
 
     fn resolve_path(&self, id: FileId) -> FileResult<PathBuf> {
-        if matches!(id.root(), VirtualRoot::Package(_)) {
-            return Err(FileError::Other(Some(
-                "Package resolution (@preview/*) will be added in v0.2.0".into(),
-            )));
-        }
+        let base_root = match id.root() {
+            VirtualRoot::Project => self.root.clone(),
+            VirtualRoot::Package(spec) => {
+                packages::resolve_package(&self.cache_dir, spec, self.offline_only)?
+            }
+        };
         id.vpath()
-            .realize(&self.root)
+            .realize(&base_root)
             .map_err(|_| FileError::AccessDenied)
     }
 }
@@ -116,29 +223,13 @@ impl World for AndroidWorld<'_> {
     }
 
     fn source(&self, id: FileId) -> FileResult<Source> {
-        if let Some(cached) = self.sources.lock().ok().and_then(|m| m.get(&id).cloned()) {
-            return Ok(cached);
-        }
         let path = self.resolve_path(id)?;
-        let text = fs::read_to_string(&path).map_err(|e| FileError::from_io(e, &path))?;
-        let source = Source::new(id, text);
-        if let Ok(mut map) = self.sources.lock() {
-            map.insert(id, source.clone());
-        }
-        Ok(source)
+        self.file_cache.load_source(id, &path)
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
-        if let Some(cached) = self.files.lock().ok().and_then(|m| m.get(&id).cloned()) {
-            return Ok(cached);
-        }
         let path = self.resolve_path(id)?;
-        let raw = fs::read(&path).map_err(|e| FileError::from_io(e, &path))?;
-        let bytes = Bytes::new(raw);
-        if let Ok(mut map) = self.files.lock() {
-            map.insert(id, bytes.clone());
-        }
-        Ok(bytes)
+        self.file_cache.load_bytes(&path)
     }
 
     fn font(&self, index: usize) -> Option<Font> {

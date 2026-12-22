@@ -1,21 +1,35 @@
+mod packages;
 mod world;
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use jni::objects::{JClass, JString};
-use jni::sys::jstring;
+use jni::sys::{jboolean, jdouble, jint, jstring};
 use jni::JNIEnv;
 use serde::Serialize;
 use typst::diag::SourceDiagnostic;
-use typst_layout::PagedDocument;
+use typst::layout::{Abs, Point};
+use typst::syntax::{FileId, RootedPath, VirtualPath, VirtualRoot};
 use typst::{World, WorldExt};
+use typst_ide::Jump;
+use typst_layout::PagedDocument;
 
-use crate::world::{AndroidWorld, FontStore};
+use crate::world::{AndroidWorld, FileCache, FontStore};
 
-static FONT_STORE: OnceLock<FontStore> = OnceLock::new();
+static FONT_STORE: OnceLock<RwLock<FontStore>> = OnceLock::new();
+static FILE_CACHE: OnceLock<FileCache> = OnceLock::new();
+static CACHE_DIR: OnceLock<RwLock<PathBuf>> = OnceLock::new();
+static LAST_COMPILED: OnceLock<Mutex<Option<LastCompiled>>> = OnceLock::new();
+
+struct LastCompiled {
+    project_dir: PathBuf,
+    main_file: String,
+    cache_dir: PathBuf,
+    document: PagedDocument,
+}
 
 #[derive(Serialize)]
 struct DiagnosticJson {
@@ -37,8 +51,38 @@ struct CompileResultJson {
     warnings: Vec<DiagnosticJson>,
 }
 
-fn get_or_init_fonts(extra_dirs: &[PathBuf]) -> &'static FontStore {
-    FONT_STORE.get_or_init(|| FontStore::load(extra_dirs))
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JumpToSourceJson {
+    ok: bool,
+    file: Option<String>,
+    line: Option<usize>,
+    column: Option<usize>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JumpToPdfJson {
+    ok: bool,
+    page: Option<usize>, // 0-indexed page number matching PDFium
+    x_pt: Option<f64>,
+    y_pt: Option<f64>,
+}
+
+fn font_store() -> &'static RwLock<FontStore> {
+    FONT_STORE.get_or_init(|| RwLock::new(FontStore::load(&[])))
+}
+
+fn file_cache() -> &'static FileCache {
+    FILE_CACHE.get_or_init(FileCache::default)
+}
+
+fn cache_dir_lock() -> &'static RwLock<PathBuf> {
+    CACHE_DIR.get_or_init(|| RwLock::new(PathBuf::from("/tmp/typst-cache")))
+}
+
+fn last_compiled() -> &'static Mutex<Option<LastCompiled>> {
+    LAST_COMPILED.get_or_init(|| Mutex::new(None))
 }
 
 fn format_diagnostic(world: &AndroidWorld<'_>, diag: &SourceDiagnostic) -> DiagnosticJson {
@@ -92,16 +136,75 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeVersion(
 pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeInit(
     mut env: JNIEnv,
     _class: JClass,
+    cache_dir: JString,
     fonts_dir: JString,
 ) -> jstring {
-    let dir_str = get_string(&mut env, &fonts_dir).unwrap_or_default();
-    let mut dirs = Vec::new();
-    if !dir_str.is_empty() {
-        dirs.push(PathBuf::from(dir_str));
+    let cache_str = get_string(&mut env, &cache_dir).unwrap_or_default();
+    if !cache_str.is_empty() {
+        let p = PathBuf::from(&cache_str);
+        let _ = fs::create_dir_all(&p);
+        if let Ok(mut guard) = cache_dir_lock().write() {
+            *guard = p;
+        }
     }
-    let store = get_or_init_fonts(&dirs);
-    let msg = format!("{{\"ok\":true,\"fonts\":{}}}", store.fonts.len());
+
+    let fonts_str = get_string(&mut env, &fonts_dir).unwrap_or_default();
+    let mut dirs = Vec::new();
+    if !fonts_str.is_empty() {
+        dirs.push(PathBuf::from(fonts_str));
+    }
+
+    let count = if FONT_STORE.get().is_none() {
+        let loaded = FontStore::load(&dirs);
+        let n = loaded.fonts.len();
+        let _ = FONT_STORE.set(RwLock::new(loaded));
+        n
+    } else {
+        font_store().read().map(|s| s.fonts.len()).unwrap_or(0)
+    };
+
+    let msg = format!("{{\"ok\":true,\"fonts\":{count}}}");
     make_jstring(&mut env, &msg)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeReloadFonts(
+    mut env: JNIEnv,
+    _class: JClass,
+    fonts_dir: JString,
+) -> jstring {
+    let fonts_str = get_string(&mut env, &fonts_dir).unwrap_or_default();
+    let mut dirs = Vec::new();
+    if !fonts_str.is_empty() {
+        dirs.push(PathBuf::from(fonts_str));
+    }
+    let loaded = FontStore::load(&dirs);
+    let count = loaded.fonts.len();
+    if let Ok(mut guard) = font_store().write() {
+        *guard = loaded;
+    }
+    let msg = format!("{{\"ok\":true,\"fonts\":{count}}}");
+    make_jstring(&mut env, &msg)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeClearCache(
+    mut env: JNIEnv,
+    _class: JClass,
+    clear_packages: jboolean,
+) -> jstring {
+    file_cache().clear();
+    if let Ok(mut guard) = last_compiled().lock() {
+        *guard = None;
+    }
+    if clear_packages != 0 {
+        let dir = cache_dir_lock().read().map(|p| p.clone()).unwrap_or_default();
+        if let Err(e) = packages::clear_package_cache(&dir) {
+            let msg = format!("{{\"ok\":false,\"error\":{}}}", serde_json::to_string(&e).unwrap_or_default());
+            return make_jstring(&mut env, &msg);
+        }
+    }
+    make_jstring(&mut env, "{\"ok\":true}")
 }
 
 #[no_mangle]
@@ -111,6 +214,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileToPdf(
     project_dir: JString,
     main_file: JString,
     output_pdf: JString,
+    offline_only: jboolean,
 ) -> jstring {
     let start = Instant::now();
 
@@ -141,8 +245,24 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileToPdf(
         }
     };
 
-    let font_store = get_or_init_fonts(&[]);
-    let world = AndroidWorld::new(PathBuf::from(&root_str), &main_str, font_store);
+    let cache_dir = cache_dir_lock().read().map(|p| p.clone()).unwrap_or_default();
+    let root_path = PathBuf::from(&root_str);
+    let store_guard = match font_store().read() {
+        Ok(g) => g,
+        Err(_) => {
+            return make_jstring(&mut env, "{\"ok\":false,\"errors\":[{\"message\":\"Font store lock poisoned\"}]}");
+        }
+    };
+
+    let world = AndroidWorld::new(
+        root_path.clone(),
+        &main_str,
+        cache_dir.clone(),
+        offline_only != 0,
+        &store_guard,
+        file_cache(),
+    );
+
     let compiled = typst::compile::<PagedDocument>(&world);
 
     let warnings: Vec<DiagnosticJson> = compiled
@@ -161,14 +281,24 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileToPdf(
                         let _ = fs::create_dir_all(parent);
                     }
                     match fs::write(&out_path, pdf_bytes) {
-                        Ok(()) => CompileResultJson {
-                            ok: true,
-                            pdf_path: Some(out_str),
-                            page_count,
-                            duration_ms: start.elapsed().as_millis() as u64,
-                            errors: vec![],
-                            warnings,
-                        },
+                        Ok(()) => {
+                            if let Ok(mut guard) = last_compiled().lock() {
+                                *guard = Some(LastCompiled {
+                                    project_dir: root_path,
+                                    main_file: main_str,
+                                    cache_dir,
+                                    document,
+                                });
+                            }
+                            CompileResultJson {
+                                ok: true,
+                                pdf_path: Some(out_str),
+                                page_count,
+                                duration_ms: start.elapsed().as_millis() as u64,
+                                errors: vec![],
+                                warnings,
+                            }
+                        }
                         Err(e) => CompileResultJson {
                             ok: false,
                             pdf_path: None,
@@ -209,5 +339,138 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileToPdf(
     };
 
     let json = serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":false}".into());
+    make_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeJumpFromPdf(
+    mut env: JNIEnv,
+    _class: JClass,
+    page_index: jint,
+    x_pt: jdouble,
+    y_pt: jdouble,
+) -> jstring {
+    let not_found = "{\"ok\":false}";
+    let guard = match last_compiled().lock() {
+        Ok(g) => g,
+        Err(_) => return make_jstring(&mut env, not_found),
+    };
+    let Some(last) = guard.as_ref() else {
+        return make_jstring(&mut env, not_found);
+    };
+    let page_idx = page_index.max(0) as usize;
+    let Some(page) = last.document.pages().get(page_idx) else {
+        return make_jstring(&mut env, not_found);
+    };
+    let store_guard = match font_store().read() {
+        Ok(g) => g,
+        Err(_) => return make_jstring(&mut env, not_found),
+    };
+
+    let world = AndroidWorld::new(
+        last.project_dir.clone(),
+        &last.main_file,
+        last.cache_dir.clone(),
+        true,
+        &store_guard,
+        file_cache(),
+    );
+
+    let click = Point::new(Abs::pt(x_pt), Abs::pt(y_pt));
+    let Some(jump) = typst_ide::jump_from_click(&world, &last.document, &page.frame, click) else {
+        return make_jstring(&mut env, not_found);
+    };
+
+    let res = match jump {
+        Jump::File(id, pos) => {
+            let file_path = id.vpath().get_with_slash().to_string();
+            let (line, col) = world
+                .source(id)
+                .ok()
+                .map(|src| {
+                    (
+                        src.lines().byte_to_line(pos).map(|l| l + 1),
+                        src.lines().byte_to_column(pos).map(|c| c + 1),
+                    )
+                })
+                .unwrap_or((None, None));
+            JumpToSourceJson {
+                ok: true,
+                file: Some(file_path),
+                line,
+                column: col,
+            }
+        }
+        _ => JumpToSourceJson {
+            ok: false,
+            file: None,
+            line: None,
+            column: None,
+        },
+    };
+
+    let json = serde_json::to_string(&res).unwrap_or_else(|_| not_found.into());
+    make_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeJumpFromSource(
+    mut env: JNIEnv,
+    _class: JClass,
+    file_rel: JString,
+    line: jint,
+    column: jint,
+) -> jstring {
+    let not_found = "{\"ok\":false}";
+    let file_str = match get_string(&mut env, &file_rel) {
+        Ok(s) => s,
+        Err(_) => return make_jstring(&mut env, not_found),
+    };
+    let guard = match last_compiled().lock() {
+        Ok(g) => g,
+        Err(_) => return make_jstring(&mut env, not_found),
+    };
+    let Some(last) = guard.as_ref() else {
+        return make_jstring(&mut env, not_found);
+    };
+    let store_guard = match font_store().read() {
+        Ok(g) => g,
+        Err(_) => return make_jstring(&mut env, not_found),
+    };
+
+    let world = AndroidWorld::new(
+        last.project_dir.clone(),
+        &last.main_file,
+        last.cache_dir.clone(),
+        true,
+        &store_guard,
+        file_cache(),
+    );
+
+    let Ok(vpath) = VirtualPath::new(&file_str) else {
+        return make_jstring(&mut env, not_found);
+    };
+    let id = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
+    let Ok(src) = world.source(id) else {
+        return make_jstring(&mut env, not_found);
+    };
+    let line_idx = (line - 1).max(0) as usize;
+    let col_idx = (column - 1).max(0) as usize;
+    let Some(cursor) = src.lines().line_column_to_byte(line_idx, col_idx) else {
+        return make_jstring(&mut env, not_found);
+    };
+
+    let positions = typst_ide::jump_from_cursor(&last.document, &src, cursor);
+    let Some(pos) = positions.into_iter().next() else {
+        return make_jstring(&mut env, not_found);
+    };
+
+    let res = JumpToPdfJson {
+        ok: true,
+        page: Some(pos.page.get().saturating_sub(1)),
+        x_pt: Some(pos.point.x.to_pt()),
+        y_pt: Some(pos.point.y.to_pt()),
+    };
+    let json = serde_json::to_string(&res).unwrap_or_else(|_| not_found.into());
     make_jstring(&mut env, &json)
 }
