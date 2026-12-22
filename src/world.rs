@@ -117,6 +117,30 @@ impl FileCache {
         }
     }
 
+    pub fn edit_live_overlay(
+        &self,
+        abs_path: &Path,
+        id: FileId,
+        start_byte: usize,
+        end_byte: usize,
+        replacement: &str,
+    ) -> bool {
+        if let Ok(mut map) = self.live_overlays.lock() {
+            if let Some(existing) = map.get_mut(abs_path) {
+                if existing.id() == id {
+                    let len = existing.len_bytes();
+                    let s = start_byte.min(len);
+                    let e = end_byte.max(s).min(len);
+                    if existing.text().is_char_boundary(s) && existing.text().is_char_boundary(e) {
+                        existing.edit(s..e, replacement);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn clear_live_overlay(&self, abs_path: &Path) {
         if let Ok(mut map) = self.live_overlays.lock() {
             map.remove(abs_path);

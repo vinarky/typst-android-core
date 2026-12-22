@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
-use jni::objects::{JClass, JString};
+use jni::objects::{JByteBuffer, JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jdouble, jfloat, jint, jstring};
 use jni::JNIEnv;
 use serde::Serialize;
@@ -61,6 +61,7 @@ struct LiveCompileResultJson {
     page_count: usize,
     duration_ms: u64,
     page_sizes: Vec<[f64; 2]>, // [widthPt, heightPt] per page
+    page_hashes: Vec<String>,  // 128-bit frame hash per page for exact dirty-page diffing
     errors: Vec<DiagnosticJson>,
     warnings: Vec<DiagnosticJson>,
 }
@@ -240,6 +241,113 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeClearLiveBuffer(
     }
 }
 
+/// Applies an incremental UTF-8 byte range edit directly to the in-RAM `Source` overlay.
+/// Returns `true` if the overlay existed and was edited incrementally, `false` if caller should seed full text.
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeEditLiveBuffer(
+    mut env: JNIEnv,
+    _class: JClass,
+    project_dir: JString,
+    active_file_rel: JString,
+    start_byte: jint,
+    end_byte: jint,
+    replacement: JString,
+) -> jboolean {
+    let (Ok(root_str), Ok(active_rel), Ok(rep_str)) = (
+        get_string(&mut env, &project_dir),
+        get_string(&mut env, &active_file_rel),
+        get_string(&mut env, &replacement),
+    ) else {
+        return 0;
+    };
+    let root_path = PathBuf::from(&root_str);
+    let Ok(vpath) = VirtualPath::new(&active_rel) else {
+        return 0;
+    };
+    let active_id = FileId::new(RootedPath::new(VirtualRoot::Project, vpath));
+    let Ok(abs_active) = active_id.vpath().realize(&root_path) else {
+        return 0;
+    };
+    let ok = file_cache().edit_live_overlay(
+        &abs_active,
+        active_id,
+        start_byte.max(0) as usize,
+        end_byte.max(0) as usize,
+        &rep_str,
+    );
+    if ok { 1 } else { 0 }
+}
+
+/// Returns `[width, height]` in pixels for a page at the given `pixel_per_pt` so Kotlin can
+/// allocate/reuse an exact-sized direct ByteBuffer + Bitmap before rendering zero-copy.
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeMeasureLivePage(
+    mut env: JNIEnv,
+    _class: JClass,
+    page_index: jint,
+    pixel_per_pt: jfloat,
+) -> jstring {
+    let guard = match last_compiled().lock() {
+        Ok(g) => g,
+        Err(_) => return make_jstring(&mut env, "{\"ok\":false}"),
+    };
+    let Some(last) = guard.as_ref() else {
+        return make_jstring(&mut env, "{\"ok\":false}");
+    };
+    let Some(page) = last.document.pages().get(page_index.max(0) as usize) else {
+        return make_jstring(&mut env, "{\"ok\":false}");
+    };
+    let scale = pixel_per_pt.clamp(0.25, 4.0) as f64;
+    let w = (page.frame.width().to_pt() * scale).ceil().max(1.0) as u32;
+    let h = (page.frame.height().to_pt() * scale).ceil().max(1.0) as u32;
+    let msg = format!("{{\"ok\":true,\"width\":{w},\"height\":{h}}}");
+    make_jstring(&mut env, &msg)
+}
+
+/// Zero-copy rasterization into a caller-allocated direct `ByteBuffer` (RGBA8888).
+/// Returns `true` if pixels were written directly into `dst_buffer`.
+#[no_mangle]
+pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeRenderLivePageDirect(
+    env: JNIEnv,
+    _class: JClass,
+    page_index: jint,
+    pixel_per_pt: jfloat,
+    dst_buffer: JByteBuffer,
+) -> jboolean {
+    let Ok(dst_ptr) = env.get_direct_buffer_address(&dst_buffer) else {
+        return 0;
+    };
+    let Ok(dst_cap) = env.get_direct_buffer_capacity(&dst_buffer) else {
+        return 0;
+    };
+    let guard = match last_compiled().lock() {
+        Ok(g) => g,
+        Err(_) => return 0,
+    };
+    let Some(last) = guard.as_ref() else {
+        return 0;
+    };
+    let Some(page) = last.document.pages().get(page_index.max(0) as usize) else {
+        return 0;
+    };
+
+    let scale = pixel_per_pt.clamp(0.25, 4.0);
+    let opts = typst_render::RenderOptions {
+        pixel_per_pt: typst::utils::Scalar::new(scale as f64),
+        render_bleed: false,
+    };
+    let pixmap = typst_render::render(page, &opts);
+    let src = pixmap.data();
+    if dst_cap < src.len() {
+        return 0;
+    }
+    // SAFETY: `dst_ptr` is valid for `dst_cap >= src.len()` bytes for the duration of the JNI call.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len());
+    }
+    1
+}
+
 /// Compiles directly in RAM using `Source::replace` overlay (no disk write, no PDF serialization),
 /// mirroring `typst.app/play/`'s instant live preview pipeline.
 #[no_mangle]
@@ -263,7 +371,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileLive(
         _ => {
             return make_jstring(
                 &mut env,
-                "{\"ok\":false,\"pageCount\":0,\"durationMs\":0,\"pageSizes\":[],\"errors\":[{\"message\":\"Invalid JNI arguments\"}],\"warnings\":[]}",
+                "{\"ok\":false,\"pageCount\":0,\"durationMs\":0,\"pageSizes\":[],\"pageHashes\":[],\"errors\":[{\"message\":\"Invalid JNI arguments\"}],\"warnings\":[]}",
             );
         }
     };
@@ -284,7 +392,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileLive(
         Err(_) => {
             return make_jstring(
                 &mut env,
-                "{\"ok\":false,\"pageCount\":0,\"durationMs\":0,\"pageSizes\":[],\"errors\":[{\"message\":\"Font store lock poisoned\"}],\"warnings\":[]}",
+                "{\"ok\":false,\"pageCount\":0,\"durationMs\":0,\"pageSizes\":[],\"pageHashes\":[],\"errors\":[{\"message\":\"Font store lock poisoned\"}],\"warnings\":[]}",
             );
         }
     };
@@ -313,6 +421,11 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileLive(
                 .iter()
                 .map(|p| [p.frame.width().to_pt(), p.frame.height().to_pt()])
                 .collect();
+            let page_hashes: Vec<String> = document
+                .pages()
+                .iter()
+                .map(|p| format!("{:032x}", typst::utils::hash128(&p.frame)))
+                .collect();
             let page_count = page_sizes.len();
             if let Ok(mut guard) = last_compiled().lock() {
                 *guard = Some(LastCompiled {
@@ -327,6 +440,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileLive(
                 page_count,
                 duration_ms: start.elapsed().as_millis() as u64,
                 page_sizes,
+                page_hashes,
                 errors: vec![],
                 warnings,
             }
@@ -336,6 +450,7 @@ pub extern "system" fn Java_com_vinarky_typst_TypstEngine_nativeCompileLive(
             page_count: 0,
             duration_ms: start.elapsed().as_millis() as u64,
             page_sizes: vec![],
+            page_hashes: vec![],
             errors: errs.iter().map(|e| format_diagnostic(&world, e)).collect(),
             warnings,
         },
